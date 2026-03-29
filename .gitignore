@@ -1,0 +1,13 @@
+# Node modules ở mọi nơi
+node_modules/
+
+# Hoặc cụ thể
+BE/node_modules/
+FE/node_modules/
+
+# File môi trường
+.env
+
+# Build
+dist/
+build/
