@@ -55,6 +55,11 @@ type AttendanceStatsResponse = {
   availableClasses: SchoolClass[]
 }
 
+type AttendanceResponse = {
+  records: AttendanceRecord[]
+  submitted: boolean
+}
+
 function App() {
   const today = new Date().toISOString().slice(0, 10)
   const monthStart = `${today.slice(0, 8)}01`
@@ -64,6 +69,8 @@ function App() {
   const [students, setStudents] = useState<Student[]>([])
   const [totalStudents, setTotalStudents] = useState(0)
   const [attendanceMap, setAttendanceMap] = useState<Record<string, AttendanceRecord>>({})
+  const [attendanceSubmitted, setAttendanceSubmitted] = useState(false)
+  const [submittedClassIds, setSubmittedClassIds] = useState<Set<string>>(new Set())
   const [selectedClassId, setSelectedClassId] = useState('')
   const [selectedDate, setSelectedDate] = useState(today)
   const [studentFile, setStudentFile] = useState<File | null>(null)
@@ -114,14 +121,16 @@ function App() {
 
   const loadClasses = async () => {
     const classData = await fetchJson<SchoolClass[]>('/classes')
-    setClasses(classData)
+    const sorted = [...classData].sort((a, b) =>
+      (a.grade ?? 0) - (b.grade ?? 0) || a.name.localeCompare(b.name, 'vi')
+    )
+    setClasses(sorted)
 
     setSelectedClassId((current) => {
-      if (current && classData.some((item) => item._id === current)) {
+      if (current && sorted.some((item) => item._id === current)) {
         return current
       }
-
-      return classData[0]?._id || ''
+      return sorted[0]?._id || ''
     })
   }
 
@@ -132,7 +141,7 @@ function App() {
     }
 
     const studentData = await fetchJson<Student[]>(`/students?classId=${classId}`)
-    setStudents(studentData)
+    setStudents([...studentData].sort((a, b) => a.name.localeCompare(b.name, 'vi')))
   }
 
   const loadTotalStudents = async () => {
@@ -143,19 +152,26 @@ function App() {
   const loadAttendance = async (classId: string, date: string) => {
     if (!classId) {
       setAttendanceMap({})
+      setAttendanceSubmitted(false)
       return
     }
 
-    const records = await fetchJson<AttendanceRecord[]>(
+    const data = await fetchJson<AttendanceResponse>(
       `/attendance?classId=${classId}&date=${date}`,
     )
 
-    const mappedRecords = records.reduce<Record<string, AttendanceRecord>>((accumulator, record) => {
+    const mappedRecords = data.records.reduce<Record<string, AttendanceRecord>>((accumulator, record) => {
       accumulator[record.studentId] = record
       return accumulator
     }, {})
 
     setAttendanceMap(mappedRecords)
+    setAttendanceSubmitted(data.submitted)
+  }
+
+  const loadSubmittedClassIds = async (date: string) => {
+    const ids = await fetchJson<string[]>(`/attendance/sessions?date=${date}`)
+    setSubmittedClassIds(new Set(ids))
   }
 
   const loadStats = async (fromDate: string, toDate: string, detailClassId?: string) => {
@@ -170,7 +186,18 @@ function App() {
       }
 
       const data = await fetchJson<AttendanceStatsResponse>(`/attendance/stats?${params.toString()}`)
-      setStatsData(data)
+      setStatsData({
+        ...data,
+        students: [...data.students].sort((a, b) =>
+          (a.studentName || '').localeCompare(b.studentName || '', 'vi')
+        ),
+        classes: [...data.classes].sort(
+          (a, b) => (a.grade ?? 0) - (b.grade ?? 0) || a.className.localeCompare(b.className, 'vi')
+        ),
+        availableClasses: [...data.availableClasses].sort(
+          (a, b) => (a.grade ?? 0) - (b.grade ?? 0) || a.name.localeCompare(b.name, 'vi')
+        ),
+      })
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Khong the tai thong ke diem danh')
     }
@@ -217,7 +244,10 @@ function App() {
       }
 
       try {
-        await loadAttendance(selectedClassId, selectedDate)
+        await Promise.all([
+          loadAttendance(selectedClassId, selectedDate),
+          loadSubmittedClassIds(selectedDate),
+        ])
       } catch (error) {
         setMessage(error instanceof Error ? error.message : 'Khong the tai diem danh')
       }
@@ -343,7 +373,7 @@ function App() {
         reason: attendanceMap[student._id]?.reason || '',
       }))
 
-      const savedRecords = await fetchJson<AttendanceRecord[]>('/attendance', {
+      const savedData = await fetchJson<AttendanceResponse>('/attendance', {
         method: 'PUT',
         body: JSON.stringify({
           classId: selectedClassId,
@@ -352,14 +382,27 @@ function App() {
         }),
       })
 
-      const mappedRecords = savedRecords.reduce<Record<string, AttendanceRecord>>((accumulator, record) => {
+      const mappedRecords = savedData.records.reduce<Record<string, AttendanceRecord>>((accumulator, record) => {
         accumulator[record.studentId] = record
         return accumulator
       }, {})
 
       setAttendanceMap(mappedRecords)
+      setAttendanceSubmitted(true)
+      setSubmittedClassIds((prev) => new Set([...prev, selectedClassId]))
       setMessage('Da luu diem danh.')
-      await loadStats(statsFromDate, statsToDate, statsDetailClassId || selectedClassId)
+
+      // Luôn cập nhật thống kê theo lớp vừa điểm danh
+      const detailClassId = selectedClassId
+      setStatsDetailClassId(detailClassId)
+
+      // Nếu ngày điểm danh nằm ngoài khoảng thống kê thì mở rộng khoảng
+      const fromDate = selectedDate < statsFromDate ? selectedDate : statsFromDate
+      const toDate = selectedDate > statsToDate ? selectedDate : statsToDate
+      if (fromDate !== statsFromDate) setStatsFromDate(fromDate)
+      if (toDate !== statsToDate) setStatsToDate(toDate)
+
+      await loadStats(fromDate, toDate, detailClassId)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Khong the luu diem danh')
     } finally {
@@ -451,20 +494,30 @@ function App() {
             </p>
 
             <div className="class-list">
-              {classes.map((schoolClass) => (
-                <button
-                  key={schoolClass._id}
-                  type="button"
-                  className={schoolClass._id === selectedClassId ? 'class-item active' : 'class-item'}
-                  onClick={() => {
-                    setSelectedClassId(schoolClass._id)
-                    setStatsDetailClassId(schoolClass._id)
-                  }}
-                >
-                  <span>{schoolClass.name}</span>
-                  <small>Khoi {schoolClass.grade || '-'}</small>
-                </button>
-              ))}
+              {classes.map((schoolClass) => {
+                const isDone = submittedClassIds.has(schoolClass._id)
+                return (
+                  <button
+                    key={schoolClass._id}
+                    type="button"
+                    className={[
+                      'class-item',
+                      schoolClass._id === selectedClassId ? 'active' : '',
+                      isDone ? 'class-item-done' : '',
+                    ].filter(Boolean).join(' ')}
+                    onClick={() => {
+                      setSelectedClassId(schoolClass._id)
+                      setStatsDetailClassId(schoolClass._id)
+                    }}
+                  >
+                    <div className="class-item-info">
+                      <span>{schoolClass.name}</span>
+                      <small>Khoi {schoolClass.grade || '-'}</small>
+                    </div>
+                    {isDone && <span className="class-done-badge">✓ Da diem danh</span>}
+                  </button>
+                )
+              })}
             </div>
           </aside>
 
@@ -493,16 +546,22 @@ function App() {
                   onChange={(event) => setSelectedDate(event.target.value)}
                 />
               </div>
-              <button type="button" onClick={handleSaveAttendance} disabled={saving}>
-                {saving ? 'Dang luu...' : 'Luu diem danh'}
-              </button>
+              {attendanceSubmitted ? (
+                <div className="submitted-badge">Da diem danh</div>
+              ) : (
+                <button type="button" onClick={handleSaveAttendance} disabled={saving}>
+                  {saving ? 'Dang luu...' : 'Luu diem danh'}
+                </button>
+              )}
             </div>
 
             <div className="card">
               <div className="section-title">
                 <h2>Bang diem danh</h2>
                 <p>
-                  {selectedClassId
+                  {attendanceSubmitted
+                    ? 'Lop nay da duoc diem danh trong ngay hom nay. Khong the chinh sua.'
+                    : selectedClassId
                     ? 'Dang hien thi danh sach hoc sinh. Tich vao o la co mat.'
                     : 'Hay chon lop hoac import file excel de co the diem danh.'}
                 </p>
@@ -539,6 +598,7 @@ function App() {
                             <input
                               type="checkbox"
                               checked={(record?.status || 'present') === 'present'}
+                              disabled={attendanceSubmitted}
                               onChange={(event) =>
                                 toggleAttendance(student._id, event.target.checked)
                               }
@@ -666,35 +726,55 @@ function App() {
                 </p>
               </div>
 
-              <div className="stats-list">
-                {!statsDetailClassId ? (
-                  <div className="empty-state">Chon mot lop de hien thi thong ke hoc sinh.</div>
-                ) : statsData.students.length === 0 ? (
-                  <div className="empty-state">Lop nay chua co du lieu diem danh trong khoang ngay da chon.</div>
-                ) : (
-                  statsData.students.map((item) => {
+              {!statsDetailClassId ? (
+                <div className="empty-state">Chon mot lop de hien thi thong ke hoc sinh.</div>
+              ) : statsData.students.length === 0 ? (
+                <div className="empty-state">Lop nay chua co du lieu diem danh trong khoang ngay da chon.</div>
+              ) : (
+                <div className="student-stats-table">
+                  <div className="student-stats-head">
+                    <span>Hoc sinh</span>
+                    <span>Co mat</span>
+                    <span>Vang</span>
+                    <span>Di tre</span>
+                    <span>Ti le</span>
+                  </div>
+                  {statsData.students.map((item) => {
                     const dobText = item.dob
                       ? new Date(item.dob).toLocaleDateString('vi-VN')
                       : 'Chua co ngay sinh'
+                    const rate = formatRate(item.presentCount, item.totalRecords)
+                    const rateNum = item.totalRecords ? Math.round((item.presentCount / item.totalRecords) * 100) : 0
 
                     return (
-                      <div className="stats-row" key={item.studentId}>
-                        <div>
+                      <div className="student-stats-row" key={item.studentId}>
+                        <div className="student-meta">
                           <strong>{item.studentName || 'Hoc sinh'}</strong>
-                          <small>
-                            {dobText} · {item.sex || 'Chua ro'}
-                          </small>
+                          <small>{dobText} · {item.sex || 'Chua ro'}</small>
                         </div>
-                        <div className="stats-row-metrics">
-                          <span>So buoi co mat: {item.presentCount}</span>
-                          <span>So buoi vang: {item.absentCount}</span>
-                          <span>Ti le: {formatRate(item.presentCount, item.totalRecords)}</span>
+                        <div className="student-stats-cell student-stats-present">
+                          <strong>{item.presentCount}</strong>
+                          <small>buoi</small>
+                        </div>
+                        <div className="student-stats-cell student-stats-absent">
+                          <strong>{item.absentCount}</strong>
+                          <small>buoi</small>
+                        </div>
+                        <div className="student-stats-cell student-stats-late">
+                          <strong>{item.lateCount}</strong>
+                          <small>buoi</small>
+                        </div>
+                        <div className="student-stats-cell student-stats-rate">
+                          <strong>{rate}</strong>
+                          <div className="rate-bar">
+                            <div className="rate-bar-fill" style={{ width: `${rateNum}%` }} />
+                          </div>
                         </div>
                       </div>
                     )
-                  })
-                )}
-              </div>
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </section>

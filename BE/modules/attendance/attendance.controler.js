@@ -1,6 +1,8 @@
 const Attendance = require("./attendance");
+const AttendanceSession = require("./attendance-session");
 const Student = require("../student/student");
 const Class = require("../class/class");
+const mongoose = require("mongoose");
 
 const normalizeDate = (dateValue) => {
   const date = dateValue ? new Date(dateValue) : new Date();
@@ -20,14 +22,18 @@ const getAttendanceByClassAndDate = async (req, res) => {
     }
 
     const normalizedDate = normalizeDate(date);
-    const records = await Attendance.find({
-      classId,
-      date: normalizedDate,
-    }).sort({ createdAt: 1 });
+
+    const [records, session] = await Promise.all([
+      Attendance.find({ classId, date: normalizedDate }).sort({ createdAt: 1 }),
+      AttendanceSession.findOne({ classId, date: normalizedDate }),
+    ]);
 
     return res.json({
       success: true,
-      data: records,
+      data: {
+        records,
+        submitted: !!session,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -50,6 +56,19 @@ const saveAttendance = async (req, res) => {
 
     const normalizedDate = normalizeDate(date);
 
+    // Kiểm tra lớp này đã điểm danh ngày này chưa
+    const existingSession = await AttendanceSession.findOne({
+      classId,
+      date: normalizedDate,
+    });
+
+    if (existingSession) {
+      return res.status(409).json({
+        success: false,
+        message: "Lop nay da duoc diem danh trong ngay hom nay",
+      });
+    }
+
     const operations = records.map((record) => ({
       updateOne: {
         filter: {
@@ -70,6 +89,9 @@ const saveAttendance = async (req, res) => {
 
     await Attendance.bulkWrite(operations);
 
+    // Đánh dấu lớp đã điểm danh ngày này
+    await AttendanceSession.create({ classId, date: normalizedDate });
+
     const savedRecords = await Attendance.find({
       classId,
       date: normalizedDate,
@@ -77,7 +99,10 @@ const saveAttendance = async (req, res) => {
 
     return res.json({
       success: true,
-      data: savedRecords,
+      data: {
+        records: savedRecords,
+        submitted: true,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -167,9 +192,19 @@ const getAttendanceStats = async (req, res) => {
     let studentSummaries = [];
 
     if (selectedDetailClassId) {
+      let detailClassObjectId;
+      try {
+        detailClassObjectId = new mongoose.Types.ObjectId(selectedDetailClassId);
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "detailClassId khong hop le",
+        });
+      }
+
       const detailFilter = {
         ...attendanceFilter,
-        classId: selectedDetailClassId,
+        classId: detailClassObjectId,
       };
 
       studentSummaries = await Attendance.aggregate([
@@ -220,7 +255,7 @@ const getAttendanceStats = async (req, res) => {
       ]);
 
       const studentsWithoutAttendance = await Student.find({
-        classId: selectedDetailClassId,
+        classId: detailClassObjectId,
       }).sort({ name: 1 });
       const existingStudentIds = new Set(studentSummaries.map((item) => String(item.studentId)));
 
@@ -261,8 +296,28 @@ const getAttendanceStats = async (req, res) => {
   }
 };
 
+const getSubmittedClassIds = async (req, res) => {
+  try {
+    const { date } = req.query;
+    const normalizedDate = normalizeDate(date);
+
+    const sessions = await AttendanceSession.find({ date: normalizedDate }).select("classId");
+
+    return res.json({
+      success: true,
+      data: sessions.map((s) => String(s.classId)),
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Khong the lay danh sach lop da diem danh",
+    });
+  }
+};
+
 module.exports = {
   getAttendanceByClassAndDate,
   saveAttendance,
   getAttendanceStats,
+  getSubmittedClassIds,
 };
